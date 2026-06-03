@@ -241,27 +241,43 @@ for old, new in [
 ]:
     c = c.replace(old, new)
 
-# (g) 移除 section/subsection 中的手动编号，防止 TOC 双编号问题
-# 所有 /section{1. TITLE} → /section{TITLE}
-# 所有 /subsection{3.4 TITLE} → /subsection{TITLE}
-# LaTeX 的 number-sections 选项会自动生成编号，手动编号会与自动编号叠加导致 TOC 中出现 "6.2 6.2"
+# (g) 修复长公式 —— 将超宽单行公式拆分为 aligned 多行
+# 模式：查找 [...] 块中超过 80 字符的行，手动拆分或由大模型辅助
+# 典型修复示例：
+# M_{xB} = r_{11} M_{xH} + ...  →  \begin{aligned} M_{xB} &= r_{11} M_{xH} ... \\ &\\quad - [...] \end{aligned}
+
+open(sys.argv[1], "w", encoding="utf-8").write(c)
+print("tex fixes applied")
+```
+
+**长公式换行规则**：
+- 优先使用 `aligned` 环境拆分，每行长度控制在 `\linewidth` 的 80% 以内
+- 在 `=` 或 `+` 或 `-` 处断行，下一行以 `&\\quad` 对齐
+- bmatrix 保持 3 列矩阵正常排版（不需要拆分）
+- 长条件表达式 (cases) 在 `,` 或 `\\` 后拆分到多行
+- Compile 后检查 `grep Overfull template.log`，对残留溢出行重复修复
+
+```
+
+### 6. 三遍�
+### 长公式换行处理
+
+对超过 `\linewidth` 80% 的公式，使用 `aligned` 环境拆分为多行。在 `=` 或 `-` 处断行，下一行以 `&\quad` 对齐。
+
+**Python 修复脚本（在 tex 生成后执行）**：
+
+```python
 import re
-def strip_manual_numbering(line):
-    line = re.sub(r"\\\\section\{\\d+\\.\\s+", r"\\\\section{", line)
-    line = re.sub(r"\\\\section\{\\d+\\s+", r"\\\\section{", line)
-    line = re.sub(r"\\\\subsection\{\\d+\\.\\d+\\s+", r"\\\\subsection{", line)
-    return line
-c = "\\n".join([strip_manual_numbering(l) for l in c.split("\\n")])
 
-# 同时清理残留的中文标题片段行（如 "TITLE}\" 的孤立行）
-lines = c.split("\\n")
-out = []
-for line in lines:
-    if re.match(r"^[一-鿿·，。、；：]+}$", line.strip()):
-        continue  # 跳过孤立的中文标题残留
-    out.append(line)
-c = "\\n".join(out)
-
+def fix_long_formulas(c):
+    """将超长 M_xB/M_yB/M_zB 公式拆分为 aligned 多行"""
+    # 模式匹配：单行超过约 80 字符的 M 公式
+    pattern = (
+        r'M_\{xB\} = r_\{11\} M_\{x[H]\} .*? - \[.*?\] \\\\\n'
+        r'M_\{yB\} = r_\{21\} M_\{x[H]\} .*? - \[.*?\] \\\\\n'
+        r'M_\{zB\} = r_\{31\} M_\{x[H]\} .*? - \[.*?\]'
+    )
+    matches = list(re.finditer(pattern, c, re.DOTALL))
     
     for m in matches:
         block = m.group(0)
@@ -342,3 +358,56 @@ M_{xB} &= r_{11} M_{xH} + r_{12} M_{yH} + r_{13} M_{zH} \\
 | Overfull ≤ 50pt | ≤5, 不影响阅读 |
 | LaTeX errors | 0 |
 | 章节编号重复 | 0 |
+
+## 小节编号去重
+
+### 问题
+
+Pandoc 在生成 `.tex` 时会将 Markdown 标题中的手动编号一并写入 `\section`/`\subsection` 参数中：
+
+```latex
+\subsection{3.7 非线性粘性阻尼}
+\subsection{6.2 广义力的激活与失效}
+```
+
+当启用 `number-sections: true` 时，LaTeX 在自动编号的同时也会读取参数中的手动编号，导致 TOC（目录）和正文中出现 **双重编号**：
+
+```
+6.2 6.2 广义力的激活与失效    ← 错误！
+```
+
+### 解决方案
+
+在所有 tex fix 步骤中，用正则表达式移除 subsection/section 参数中的手动编号：
+
+```python
+import re
+
+def strip_manual_numbering(line):
+    """移除 section/subsection 中的手动编号"""
+    line = re.sub(r"\\section{\d+\.\s+", r"\\section{", line)
+    line = re.sub(r"\\section{\d+\s+", r"\\section{", line)
+    line = re.sub(r"\\subsection{\d+\.\d+\s+", r"\\subsection{", line)
+    return line
+
+c = "\n".join([strip_manual_numbering(l) for l in c.split("\n")])
+```
+
+修复后 TOC 应为：
+```
+6.2 广义力的激活与失效        ← 正确（只有自动编号）
+```
+
+### 残留中文标题行清理
+
+同时需要删除 quarto 生成 tex 过程中可能残留的孤立中文标题片段（如 `非线性粘性阻尼}\label{...}` 单独占一行）：
+
+```python
+lines = c.split("\n")
+out = []
+for line in lines:
+    if re.match(r"^[一-鿿·，。、；：]+}$", line.strip()):
+        continue  # 跳过孤立的中文标题残留
+    out.append(line)
+c = "\n".join(out)
+```
